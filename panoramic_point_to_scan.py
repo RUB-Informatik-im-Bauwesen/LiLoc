@@ -56,6 +56,97 @@ def _read_e57(pc_e57: pye57.E57, bb_size=-1):
     pc_cache[header.guid] = (points, colors)
     return points, colors
 
+"""Author: ChatGPT"""
+def dict_to_camera_matrix(cam_dict):
+    # --- Intrinsic matrix ---
+    intr = cam_dict['intrinsics']
+    fx = intr['focalLengthPixelsX']
+    fy = intr['focalLengthPixelsY']
+    px = intr['imageWidth']
+    py = intr['imageHeight']
+    cx = intr['principalPointX']
+    cy = intr['principalPointY']
+    K = np.array([
+        [fx/px*2, 0,   0],
+        [0,  fy/py*2,  0],
+        [0,  0,   1]
+    ])
+
+    # --- Extrinsic matrix ---
+    pose = cam_dict['pose']
+    rw, rx, ry, rz = pose['rw'], pose['rx'], pose['ry'], pose['rz']
+    tx, ty, tz = pose['tx'], pose['ty'], pose['tz']
+
+    # Normalize quaternion
+    norm = np.sqrt(rw**2 + rx**2 + ry**2 + rz**2)
+    rw, rx, ry, rz = rw/norm, rx/norm, ry/norm, rz/norm
+
+    # Quaternion to rotation matrix
+    R = trimesh.transformations.quaternion_matrix([rw,rx,ry,rz])
+    v = np.array([tx, ty, tz])
+    t = trimesh.transformations.translation_matrix(v)
+
+    # [R|t] (3x4)
+    #Rt = np.hstack((R, t))
+
+    # Camera matrix
+    # P = K @ R
+    return K, t @ R, v
+
+def match_to_geometry(match, img_a, img_b, camera_poses):
+    mat = np.array(match["matrix"])
+
+    #a_to_b = cv2.warpPerspective(img_b, np.linalg.inv(mat), (img_a.shape[1], img_a.shape[0]))
+    #overlay = cv2.addWeighted(img_a, 0.5, a_to_b, 0.5, 0)
+
+    #cv2.imshow("debug", overlay)
+    #cv2.waitKey(1000)
+    # print(pts)
+
+    # Map the phone image center (b) into the scanner image (a).
+    # mat maps a -> b, so we need b -> a: use the directly fitted matrix_inv
+    # when available (it is not exactly the algebraic inverse).
+    mat_b2a = np.array(match["matrix_inv"]) if "matrix_inv" in match else np.linalg.inv(mat)
+
+    # Homography points are normalized by each image's max dimension: (x=col/s, y=row/s)
+    s_b = np.max(img_b.shape[:2])
+    pan_img_points = np.array([[img_b.shape[1] / 2 / s_b, img_b.shape[0] / 2 / s_b, 1]])
+    r = mat_b2a @ pan_img_points.T
+    r = r / r[2]  # perspective divide
+
+    # Image a pixel (u, v) -> camera frame: x = image right, y = image up, z = back
+    s_a = np.max(img_a.shape[:2])
+    W_a, H_a = img_a.shape[1], img_a.shape[0]
+    r_c = np.array([[2 * r[0, 0] * s_a / W_a - 1],
+                    [1 - 2 * r[1, 0] * s_a / H_a],
+                    [-1.0]])
+
+    scan_img = match["image_a"]
+    point_cloud_name = list(filter(lambda v: scan_img in list(map(lambda l: l["file"].split(".")[0],camera_poses[v]["images"])), camera_poses.keys()))[0]
+    #print(f"Looking for point cloud {point_cloud_filename}")
+    point_cloud_data = camera_poses[point_cloud_name]
+    scan_img_mat_int, scan_img_mat_ext, origin = dict_to_camera_matrix(list(filter(lambda l: l["file"].startswith(scan_img), point_cloud_data["images"]))[0])
+    ray = transform_points(r_c, scan_img_mat_ext, scan_img_mat_int)[0]
+    return origin, ray
+
+
+
+def transform_points(points, scan_img_mat_ext, scan_img_mat_int):
+    #r = np.array([[0, 0, -1],
+    #              [-1, -1, -1], [0, -1, -1], [1, -1, -1],
+    #              [-1, 0, -1], [0, 0, -1], [1, 0, -1],
+    #              [-1, 1, -1], [0, 1, -1], [1, 1, -1]]).transpose()
+    print("Scan img point: " + str(points))
+    print("Scan mat: " + str(scan_img_mat_int) + "\n" + str(scan_img_mat_ext))
+    s = np.linalg.inv(scan_img_mat_int) @ points
+    s = trimesh.transformations.transform_points(s.T, scan_img_mat_ext, translate=False).T
+    rays = []
+    for i in range(s.shape[1]):
+        v = s[..., i].reshape(-1)
+        v /= np.linalg.norm(v)
+        rays.append(v)
+    print("Transformed points:", rays)
+    return rays
 
 def find_rays(origins: list, rays: list, point_cloud_filename: str, show=False, images=None, reference_model_path=None, reference_model_transform=None):
     pc_e57 = pye57.E57(point_cloud_filename)
