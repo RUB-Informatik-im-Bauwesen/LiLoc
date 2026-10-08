@@ -150,7 +150,7 @@ def visualize(test_file_path, point_cloud_filename):
     origins = []
     rays = []
     images = []
-    for results in ds["matches"][:2]:
+    for results in ds["matches"]:
         print("Casting " + str(results))
         img_a_id = results["image_a"]
         img_b_id = results["image_b"]
@@ -184,25 +184,29 @@ def match_to_geometry(match, img_a, img_b, camera_poses):
     #cv2.waitKey(1000)
     # print(pts)
 
-    # Transform from a to b
-    # pan_img_points = np.array([[0.5 * img_b.shape[0],0.5*img_b.shape[1],0]])
-    pan_img_points = np.array([[img_b.shape[0],img_b.shape[1],0]]) / np.max(img_b.shape[:2]) / 2
-    r = np.linalg.inv(mat) @ pan_img_points.T
-    r = r / r[2]
-    # r[2] = 1
-    # r_c = (r.T / np.array((img_a.shape[1]/2, img_a.shape[0]/2, 1)) - np.array((1,1,0))).T  # to cam coords
-    r_c = (r.T * 2 - np.array((1,1,1))).T  # to cam coords
-    r_c = np.array((r_c[1, ...], -r_c[0, ...], -r_c[2, ...]))
-    #r[...,2] = -1  # z-Coordinate
-    #r[...,1] *= -1  # flip y (because pixels count from the top, but camera doesnt)
-    #r_c = r_c.T
+    # Map the phone image center (b) into the scanner image (a).
+    # mat maps a -> b, so we need b -> a: use the directly fitted matrix_inv
+    # when available (it is not exactly the algebraic inverse).
+    mat_b2a = np.array(match["matrix_inv"]) if "matrix_inv" in match else np.linalg.inv(mat)
+
+    # Homography points are normalized by each image's max dimension: (x=col/s, y=row/s)
+    s_b = np.max(img_b.shape[:2])
+    pan_img_points = np.array([[img_b.shape[1] / 2 / s_b, img_b.shape[0] / 2 / s_b, 1]])
+    r = mat_b2a @ pan_img_points.T
+    r = r / r[2]  # perspective divide
+
+    # Image a pixel (u, v) -> camera frame: x = image right, y = image up, z = back
+    s_a = np.max(img_a.shape[:2])
+    W_a, H_a = img_a.shape[1], img_a.shape[0]
+    r_c = np.array([[2 * r[0, 0] * s_a / W_a - 1],
+                    [1 - 2 * r[1, 0] * s_a / H_a],
+                    [-1.0]])
 
     scan_img = match["image_a"]
     point_cloud_name = list(filter(lambda v: scan_img in list(map(lambda l: l["file"].split(".")[0],camera_poses[v]["images"])), camera_poses.keys()))[0]
     #print(f"Looking for point cloud {point_cloud_filename}")
     point_cloud_data = camera_poses[point_cloud_name]
     scan_img_mat_int, scan_img_mat_ext, origin = dict_to_camera_matrix(list(filter(lambda l: l["file"].startswith(scan_img), point_cloud_data["images"]))[0])
-    # TODO: is the camera matrix ext transform correct?
     ray = transform_points(r_c, scan_img_mat_ext, scan_img_mat_int)[0]
     return origin, ray
 
