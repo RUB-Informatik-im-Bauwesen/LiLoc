@@ -1,0 +1,7 @@
+# Minimal MTL for rtc_360_model.obj (the original was not shipped)
+newmtl Material
+Ka 0.5 0.5 0.5
+Kd 0.7 0.7 0.7
+Ks 0.3 0.3 0.3
+d 1.0
+illum 2

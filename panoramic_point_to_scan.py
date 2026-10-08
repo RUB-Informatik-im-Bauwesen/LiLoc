@@ -148,24 +148,31 @@ def transform_points(points, scan_img_mat_ext, scan_img_mat_int):
     print("Transformed points:", rays)
     return rays
 
-def find_rays(origins: list, rays: list, point_cloud_filename: str, show=False, images=None, reference_model_path=None, reference_model_transform=None):
-    pc_e57 = pye57.E57(point_cloud_filename)
+def raycast_rays(origins: list, rays: list, point_cloud_filename: str):
+    """Cast each (origin, ray) against the point cloud.
 
+    Returns (results, points, colors) where results[i] is None (miss) or a dict
+    with "point", "normal" and "distance" (world coordinates, distance from
+    origin to hit). points/colors are the raw cloud, for visualization/export.
+    """
+    pc_e57 = pye57.E57(point_cloud_filename)
     points, colors = _read_e57(pc_e57)
 
-
-    #yz_flip = np.array([[1,0,0],[0,0,-1],[0,1,0]])
-    #rays = [yz_flip @ ray for ray in rays]
-    print(f"Rays: {rays}")
-
-    out_3d_points = [find_ray(ray, points, origin) for origin, ray in zip(origins, rays)]
-
-    if show:
-        pc = trimesh.points.PointCloud(points, colors)
-        visualize(pc, rays, out_3d_points, origins, images, reference_model_path=reference_model_path,
-                  reference_model_transform=reference_model_transform)
-
-    return [o[0] if o is not None else None for o in out_3d_points]
+    results = []
+    for origin, ray in zip(origins, rays):
+        hit = find_ray(ray, points, origin)
+        if hit is None:
+            results.append(None)
+        else:
+            point, normal = hit
+            origin = np.asarray(origin, dtype=float)
+            point = np.asarray(point, dtype=float)
+            results.append({
+                "point": point,
+                "normal": np.asarray(normal, dtype=float),
+                "distance": float(np.linalg.norm(point - origin)),
+            })
+    return results, points, colors
 
 def visualize(pc, rays, out_3d_points, origins, images=None, reference_model_path=None, reference_model_transform=None):
     trimesh.Trimesh()
