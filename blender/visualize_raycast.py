@@ -3,7 +3,8 @@
 Loads `raycast_results.json` (written by demo.py) and builds a scene with:
   * scanner models at their poses
   * the raycasts (origin -> hit, or origin -> origin+dir for misses)
-  * the matched phone images, pasted at their 3D hit locations facing the camera
+  * the matched phone images, pasted at their 3D hit locations (or at max range
+    on a miss) facing the camera
 
 Run from the Scripting workspace (F3 -> "Run Script"), or headless:
     blender --python blender/visualize_raycast.py -- /path/to/raycast_results.json
@@ -30,7 +31,7 @@ SCAN_MODEL_SCALE = 1.5
 
 IMAGE_WIDTH = 1.0      # world-space width (m) of each pasted phone image
 RAY_RADIUS = 0.02
-MISS_LENGTH = 10.0     # how far a miss ray is drawn (m)
+MISS_LENGTH = 20.0     # how far a miss ray is drawn (m); match the raycast tube length
 ORIGIN_MARKER_RADIUS = 0.1
 
 CLEAR_SCENE = True
@@ -232,8 +233,8 @@ def main():
         hit = loc.get("hit")
         if hit is not None:
             centers.append(Vector(hit["point"]))
-            if loc.get("image_transform") is not None:
-                add_image(loc)
+        if loc.get("image_transform") is not None:
+            add_image(loc)
 
     if MARK_ORIGINS:
         for origin in origins_seen.values():

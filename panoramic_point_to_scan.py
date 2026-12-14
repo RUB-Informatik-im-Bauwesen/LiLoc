@@ -10,9 +10,15 @@ import trimesh.path
 import trimesh.path.entities
 from trimesh.transformations import translation_matrix, rotation_matrix, translation_from_matrix
 
+from cylinder_cast import cylinder_cast
 from image_plane import ImagePlane
 
 scanner_viz_scale = 1.5
+
+# Raycast tube parameters (m); RAYCAST_LENGTH doubles as the "max range" where
+# miss images are placed in the viewers.
+RAYCAST_LENGTH = 20.0
+RAYCAST_RADIUS = 0.3
 
 pc_cache = {}
 
@@ -94,6 +100,12 @@ def dict_to_camera_matrix(cam_dict):
     return K, t @ R, v
 
 def match_to_geometry(match, img_a, img_b, camera_poses):
+    """Map the phone image center into the matched panorama image and
+    unproject it with the panorama camera.
+
+    Returns (origin, ray, phone_img_id): `origin` is the panorama camera
+    position, `ray` the world-space ray through the mapped point.
+    """
     mat = np.array(match["matrix"])
 
     #a_to_b = cv2.warpPerspective(img_b, np.linalg.inv(mat), (img_a.shape[1], img_a.shape[0]))
@@ -103,31 +115,46 @@ def match_to_geometry(match, img_a, img_b, camera_poses):
     #cv2.waitKey(1000)
     # print(pts)
 
-    # Map the phone image center (b) into the scanner image (a).
-    # mat maps a -> b, so we need b -> a: use the directly fitted matrix_inv
-    # when available (it is not exactly the algebraic inverse).
+    # mat maps a -> b, so we need the phone -> panorama direction: mat when
+    # a is the phone, matrix_inv when b is the phone. Use the directly fitted
+    # matrix_inv when available (it is not exactly the algebraic inverse).
     mat_b2a = np.array(match["matrix_inv"]) if "matrix_inv" in match else np.linalg.inv(mat)
 
+    # The panorama is the image that has a camera pose; the phone is the
+    # other one. Their a/b roles differ between datasets.
+    cam_files = {l["file"].split(".")[0]
+                 for s in camera_poses.values() for l in s["images"]}
+    pano_is_a = match["image_a"] in cam_files
+    pano_is_b = match["image_b"] in cam_files
+    if pano_is_a == pano_is_b:
+        raise KeyError(f"expected exactly one of {match['image_a']} / "
+                       f"{match['image_b']} to be a panorama camera image")
+    pano_img_id = match["image_a"] if pano_is_a else match["image_b"]
+    phone_img_id = match["image_b"] if pano_is_a else match["image_a"]
+    img_pano = img_a if pano_is_a else img_b
+    img_phone = img_b if pano_is_a else img_a
+    h_phone2pano = mat if pano_is_b else mat_b2a
+
+    # Map the phone image center into the panorama image.
     # Homography points are normalized by each image's max dimension: (x=col/s, y=row/s)
-    s_b = np.max(img_b.shape[:2])
-    pan_img_points = np.array([[img_b.shape[1] / 2 / s_b, img_b.shape[0] / 2 / s_b, 1]])
-    r = mat_b2a @ pan_img_points.T
+    s_ph = np.max(img_phone.shape[:2])
+    phone_center = np.array([[img_phone.shape[1] / 2 / s_ph, img_phone.shape[0] / 2 / s_ph, 1]])
+    r = h_phone2pano @ phone_center.T
     r = r / r[2]  # perspective divide
 
-    # Image a pixel (u, v) -> camera frame: x = image right, y = image up, z = back
-    s_a = np.max(img_a.shape[:2])
-    W_a, H_a = img_a.shape[1], img_a.shape[0]
-    r_c = np.array([[2 * r[0, 0] * s_a / W_a - 1],
-                    [1 - 2 * r[1, 0] * s_a / H_a],
+    # Panorama pixel (u, v) -> camera frame: x = image right, y = image up, z = back
+    s_pa = np.max(img_pano.shape[:2])
+    W_pa, H_pa = img_pano.shape[1], img_pano.shape[0]
+    r_c = np.array([[2 * r[0, 0] * s_pa / W_pa - 1],
+                    [1 - 2 * r[1, 0] * s_pa / H_pa],
                     [-1.0]])
 
-    scan_img = match["image_a"]
-    point_cloud_name = list(filter(lambda v: scan_img in list(map(lambda l: l["file"].split(".")[0],camera_poses[v]["images"])), camera_poses.keys()))[0]
+    point_cloud_name = list(filter(lambda v: pano_img_id in list(map(lambda l: l["file"].split(".")[0],camera_poses[v]["images"])), camera_poses.keys()))[0]
     #print(f"Looking for point cloud {point_cloud_filename}")
     point_cloud_data = camera_poses[point_cloud_name]
-    scan_img_mat_int, scan_img_mat_ext, origin = dict_to_camera_matrix(list(filter(lambda l: l["file"].startswith(scan_img), point_cloud_data["images"]))[0])
+    scan_img_mat_int, scan_img_mat_ext, origin = dict_to_camera_matrix(list(filter(lambda l: l["file"].startswith(pano_img_id), point_cloud_data["images"]))[0])
     ray = transform_points(r_c, scan_img_mat_ext, scan_img_mat_int)[0]
-    return origin, ray
+    return origin, ray, phone_img_id
 
 
 
@@ -179,24 +206,28 @@ def visualize(pc, rays, out_3d_points, origins, images=None, reference_model_pat
     scene: trimesh.scene.Scene = trimesh.scene.Scene()
     scene.add_geometry(pc, "pointcloud")
     for index, (out, ray, origin) in enumerate(itertools.zip_longest(out_3d_points, rays, origins)):
+        ray = np.asarray(ray, dtype=float)
+        ray = ray / np.linalg.norm(ray)
         if out is None:
-            ray /= np.linalg.norm(ray)
-            ray_path = trimesh.load_path([origin, origin + ray * 10])
-            scene.add_geometry(ray_path)
-            continue
-        (out_pt, out_normal) = out
-        out_normal = -ray
+            # No hit: place the image at max range so the ray direction is still visible
+            out_pt = origin + ray * RAYCAST_LENGTH
+            out_normal = -ray
+        else:
+            (out_pt, out_normal) = out
+            out_normal = -ray
         ray_path = trimesh.load_path([origin, out_pt])
         print("Placing image at", out_pt, out_normal)
 
-        closest_point_viz = trimesh.primitives.Sphere(radius=0.1, center=out_pt)
-        closest_point_viz.visual = trimesh.visual.ColorVisuals()
-        closest_point_viz.visual.face_colors = np.array([255, 0, 0, 255] * len(closest_point_viz.faces)).reshape(
-            len(closest_point_viz.faces), 4)
+        if out is not None:
+            closest_point_viz = trimesh.primitives.Sphere(radius=0.1, center=out_pt)
+            closest_point_viz.visual = trimesh.visual.ColorVisuals()
+            closest_point_viz.visual.face_colors = np.array([255, 0, 0, 255] * len(closest_point_viz.faces)).reshape(
+                len(closest_point_viz.faces), 4)
+            scene.add_geometry(closest_point_viz)
 
-        laser_scanner_viz = trimesh.load_mesh("example/rtc_360_model.obj").apply_scale(
-            scanner_viz_scale).apply_translation(origin)
-        scene.add_geometry(laser_scanner_viz)
+            laser_scanner_viz = trimesh.load_mesh("example/rtc_360_model.obj").apply_scale(
+                scanner_viz_scale).apply_translation(origin)
+            scene.add_geometry(laser_scanner_viz)
 
         if images is not None and len(images) > index:
             image_viz = (ImagePlane(images[index])
@@ -208,10 +239,8 @@ def visualize(pc, rays, out_3d_points, origins, images=None, reference_model_pat
                         .apply_transform(translation_matrix(out_normal))
                         )
             scene.add_geometry(image_viz)
-            
 
         # scene.add_geometry(cast_cylinder)
-        scene.add_geometry(closest_point_viz)
         scene.add_geometry(ray_path)
 
     arr_x = trimesh.load_path([np.array((0, 0, 0)), np.array((1, 0, 0))])
@@ -332,54 +361,15 @@ def visualize_scanners(point_cloud_filename: str, scanner_data: dict) -> trimesh
 
 
 def find_ray(ray, points, scanner_tr):
-    # image_dimensions = np.array([8192, 3393])
-    # image_point = in_2d_point
-    # image_point = np.array([0, image_dimensions[1]/4+100])*2
-    # Spherical to cartesian
-    ray_direction = np.array(ray)
-    ray_direction /= np.linalg.norm(ray_direction)
-    #ray_direction @= np.linalg.inv(scanner_rot)
-    ray_rotation = look_at_matrix(ray_direction, np.array([0,0,1]))
+    """Cast a cylinder (RAYCAST_LENGTH x RAYCAST_RADIUS) from scanner_tr along ray.
 
-    ray_origin = scanner_tr
-
-    print("Ray:", ray_origin, ray_direction)
-    # ray_path = trimesh.load_path([ray_origin, ray_origin + ray_direction * 15])
-
-    cast_length = 20
-    cast_radius = 0.3
-    cast_origin = translation_matrix(ray_origin + ray_direction * (cast_length / 2))
-    cast_cylinder = (trimesh.primitives.Cylinder(radius=cast_radius, height=cast_length)
-                     #.apply_transform(rotation_matrix(np.pi / 2, [, 0, 0]))
-                     .apply_transform(ray_rotation)
-                     .apply_transform(cast_origin))
-    #debug_cast_cylinders.append(cast_cylinder)
-    print("Finding closest point...")
-    contains = cast_cylinder.contains(points)
-    points_in_cylinder = points[contains]
-    n_points_in_cylinder = points_in_cylinder.shape[0]
-    if n_points_in_cylinder > 0:
-        print("Points in cylinder =", n_points_in_cylinder)
-        point_distance = trimesh.points.point_plane_distance(points_in_cylinder, plane_origin=ray_origin, plane_normal=ray_direction)
-        closest_points_indices = np.argsort(point_distance)
-        closest_point = points_in_cylinder[closest_points_indices[0], ...]
-
-        # quick and dirty normal estimation
-        try:
-            second_closest_point = points_in_cylinder[closest_points_indices[1], ...]
-            third_closest_point = points_in_cylinder[closest_points_indices[2], ...]
-            normal = np.cross(closest_point - second_closest_point, closest_point - third_closest_point)
-            normal /= np.linalg.norm(normal)
-            if np.dot(normal, ray_origin - closest_point) < 0:
-                normal *= -1  # flip if facing away from the ray origin
-        except:
-            print("Not enough points for normals")
-            normal = np.array([1,0,0])
-
-        print("Closest point =", closest_point)
-        return closest_point, normal
-    print("No points in cylinder for", ray_direction)
-    return None
+    Returns (point, normal) of the first cloud point inside the tube, or None.
+    """
+    hit = cylinder_cast(points, scanner_tr, ray, length=RAYCAST_LENGTH, radius=RAYCAST_RADIUS)
+    if hit is None:
+        print("No points in cylinder for", ray)
+        return None
+    return hit.point, hit.normal
 
 
 def find_point(in_2d_point, points, scanner_tr, scanner_rot):

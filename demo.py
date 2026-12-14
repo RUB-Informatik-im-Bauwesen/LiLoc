@@ -18,8 +18,8 @@ def raycast(test_file_path, point_cloud_filename):
       images: the (downscaled) phone images, for the trimesh viewer.
       points, colors: the raw point cloud.
     """
-    ds = DataSource(test_file_path + "out/matches_pano_dcim/matches.json")
-    with open(test_file_path + "pano/scanner_poses.json") as f:
+    ds = DataSource(test_file_path + "liloc_out/dcim_pano/matches.json")
+    with open(test_file_path + "Pointcloud/pano/scanner_poses.json") as f:
         camera_poses = json.load(f)
 
     localizations = []
@@ -32,16 +32,18 @@ def raycast(test_file_path, point_cloud_filename):
         img_b_id = match["image_b"]
         img_a = ds.get_image(img_a_id)
         img_b = ds.get_image(img_b_id)
-        origin, ray = panoramic_point_to_scan.match_to_geometry(match, img_a, img_b, camera_poses)
+        origin, ray, phone_id = panoramic_point_to_scan.match_to_geometry(match, img_a, img_b, camera_poses)
+        pano_id = img_a_id if phone_id == img_b_id else img_b_id
+        phone_img = img_a if phone_id == img_a_id else img_b
         origins.append(origin)
         rays.append(ray)
-        images.append(img_b)
+        images.append(phone_img)
         localizations.append({
             "match_id": match.get("match_id"),
-            "image": img_b_id,
-            "image_file": ds["image_set_b"][img_b_id]["filepath"],
-            "pano_image": img_a_id,
-            "image_size": [int(img_b.shape[1]), int(img_b.shape[0])],
+            "image": phone_id,
+            "image_file": _image_file_path(ds, phone_id),
+            "pano_image": pano_id,
+            "image_size": [int(phone_img.shape[1]), int(phone_img.shape[0])],
         })
 
     results, points, colors = panoramic_point_to_scan.raycast_rays(origins, rays, point_cloud_filename)
@@ -73,6 +75,15 @@ def visualize(localizations, images, points, colors,
                                       reference_model_transform=reference_model_transform)
 
 
+def _image_file_path(ds, img_id):
+    """File path of an image in any of the data source's image sets."""
+    for name in ("image_set", "image_set_a", "image_set_b"):
+        img_set = ds.get(name) or {}
+        if img_id in img_set:
+            return img_set[img_id]["filepath"]
+    raise KeyError(img_id)
+
+
 def _image_plane_transform(origin, hit):
     """4x4 transform placing an image plane at `hit`, facing the camera at `origin`.
 
@@ -101,7 +112,7 @@ def export_results(test_file_path, point_cloud_filename, localizations, path=Non
     if path is None:
         path = test_file_path + "out/raycast_results.json"
 
-    with open(test_file_path + "pano/scanner_poses.json") as f:
+    with open(test_file_path + "PointCloud/pano/scanner_poses.json") as f:
         scanner_poses = json.load(f)
 
     scanners = []
@@ -120,11 +131,14 @@ def export_results(test_file_path, point_cloud_filename, localizations, path=Non
     out_localizations = []
     for loc in localizations:
         out = dict(loc)
+        origin = np.array(loc["origin"])
         if loc["hit"] is not None:
-            out["image_transform"] = _image_plane_transform(
-                np.array(loc["origin"]), np.array(loc["hit"]["point"])).tolist()
+            at = np.array(loc["hit"]["point"])
         else:
-            out["image_transform"] = None
+            # No hit: place the image at max range so the ray direction is still visible
+            direction = np.array(loc["direction"])
+            at = origin + direction / np.linalg.norm(direction) * panoramic_point_to_scan.RAYCAST_LENGTH
+        out["image_transform"] = _image_plane_transform(origin, at).tolist()
         out_localizations.append(out)
 
     result = {
@@ -143,8 +157,8 @@ def export_results(test_file_path, point_cloud_filename, localizations, path=Non
 
 
 if __name__ == "__main__":
-    test_file_path = "C:/dev/liloc/data/rub_parkhaus/"
-    point_cloud_filename = test_file_path + "pc/RUB_Parkhaus_2025-03-24_gesamt_10cm.e57"
+    test_file_path = "C:/sciebo/BRIX/07 - Data/B9_Kleve/"
+    point_cloud_filename = test_file_path + "Pointcloud/pc/B9_Kleve_4102504.e57"
 
     localizations, images, points, colors = raycast(test_file_path, point_cloud_filename)
     # Export before opening the blocking viewer, so the JSON is written either way
